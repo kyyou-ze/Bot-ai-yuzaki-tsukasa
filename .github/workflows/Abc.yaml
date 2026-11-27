@@ -1,0 +1,51 @@
+name: Fake Commit (Pilih File/Folder)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_path:
+        description: 'Path file atau folder (contoh: src/index.js atau docs/ atau . untuk semua)'
+        required: true
+        default: '.'
+        type: string
+      commit_message:
+        description: 'Pesan commit'
+        required: true
+        default: 'chore: update minor'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  fake-commit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Buat perubahan palsu pada target yang dipilih
+        run: |
+          TARGET="${{ github.event.inputs.target_path }}"
+          
+          # Jika target adalah file, tambahkan baris kosong di akhir file
+          if [ -f "$TARGET" ]; then
+            echo "" >> "$TARGET"
+          # Jika target adalah folder (termasuk '.'), buat atau update file tersembunyi di dalamnya
+          elif [ -d "$TARGET" ]; then
+            echo "Last touch: $(date)" > "$TARGET/.keep"
+          else
+            echo "Error: File atau folder '$TARGET' tidak ditemukan!"
+            exit 1
+          fi
+
+      - name: Add, Commit, dan Push
+        run: |
+          git config --local user.email "github-actions[bot]@://github.com"
+          git config --local user.name "github-actions[bot]"
+          
+          git add "${{ github.event.inputs.target_path }}"
+          git commit -m "${{ github.event.inputs.commit_message }}"
+          git push
+          
