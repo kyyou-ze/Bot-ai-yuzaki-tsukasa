@@ -368,7 +368,7 @@ Ringkasan hasil penyesuaian untuk panel:
      ```
    - Jika memakai egg Node.js generic: cukup set **Main file** = `index.js`. Egg biasanya menjalankan `npm install` otomatis saat start jika `package.json` ada.
 6. Atur **Running when console shows** ke `[READY]` (bot mencetak `[READY] Tsukasa siap menerima pesan.`).
-7. Start server. Jika `PAIRING_NUMBER` diisi, console akan menampilkan **pairing code**; masukkan di WhatsApp → **Perangkat Tertaut** → **Tautkan dengan nomor telepon**. Jika tidak, scan QR di console.
+7. Start server. Jika `PAIRING_NUMBER` diisi, console akan menampilkan **pairing code** (baris `[PAIRING] KODE: ...`); masukkan yang paling baru di WhatsApp → **Perangkat Tertaut** → **Tautkan dengan nomor telepon**. Jika tidak, scan QR di console.
 8. Setelah `[WA] Terhubung`, cek HTTP API di `http://IP:PORT/healthz` (sesuai allocation).
 
 ### Catatan penting Pterodactyl
@@ -1171,12 +1171,12 @@ Binary cloudflared diunduh otomatis sekali ke `data/bin/`. Bila hosting membloki
 
 ## Troubleshooting
 
-- **Tidak ada QR/pairing code**: Periksa log, pastikan folder sesi bisa ditulis dan `PAIRING_NUMBER` benar (kode negara, tanpa `+`). Kalau sebelumnya pairing sempat gagal, `creds.json` bisa menyimpan `me` setengah jadi; bot sekarang memindahkannya otomatis ke `session.loggedout-<waktu>` saat menerima 401.
-- **Kode pairing kedaluwarsa**: tiap kali bot meminta kode baru, kode lama otomatis tidak berlaku, dan WhatsApp juga punya batas umur sendiri. Jeda default **2 menit** (`PAIRING_REFRESH_SEC=120`, bisa diatur 30–900 detik). Console menampilkan cap waktu `🔑 KODE PAIRING TERBARU` — selalu pakai kode yang paling baru dan masukkan segera. Kalau tetap ditolak, restart bot lalu pakai kode yang langsung muncul. Pastikan nomor di `PAIRING_NUMBER` adalah nomor WhatsApp yang dipakai untuk menautkan (format `628...`, tanpa `+`).
+- **Tidak ada QR/pairing code**: Periksa log, pastikan folder sesi bisa ditulis dan `PAIRING_NUMBER` benar (kode negara, tanpa `+`). Kalau sebelumnya pairing sempat gagal, `creds.json` bisa menyimpan `me` setengah jadi; bot sekarang membersihkannya otomatis saat start. Kode juga dicetak langsung ke console lewat baris `[PAIRING] KODE: ...` sehingga tetap terlihat walau `LOG_LEVEL` di atas `info`.
+- **Kode pairing kedaluwarsa**: tiap kali bot meminta kode baru, kode lama otomatis tidak berlaku, dan WhatsApp juga punya batas umur sendiri. Jeda default **2 menit** (`PAIRING_REFRESH_SEC=120`, bisa diatur 30–900 detik). Console menampilkan cap waktu `🔑 KODE PAIRING TERBARU` dan `[PAIRING] KODE: ...` — selalu pakai kode yang paling baru dan masukkan segera. Kalau tetap ditolak, restart bot lalu pakai kode yang langsung muncul. Pastikan nomor di `PAIRING_NUMBER` adalah nomor WhatsApp yang dipakai untuk menautkan (format `628...`, tanpa `+`).
 - **`GEMINI_API_KEYS` fatal**: Tambahkan minimal satu API key Gemini.
 - **Fitur hijabin/TTS gagal**: Cek kredensial di environment.
 - **Sticker animasi gagal**: Pastikan `npm install` selesai (ffmpeg-static terpasang) atau set `FFMPEG_PATH`.
-- **Reconnecting terus**: Hapus isi folder sesi hanya jika benar-benar ingin pairing ulang (akan minta QR/kode baru).
+- **Reconnecting terus saat minta pairing code**: Kredensial sementara dari `requestPairingCode()` kini sengaja **tidak disimpan** sampai pairing sukses, sehingga 401 saat kode belum dikonfirmasi tidak memicu reset sesi berulang. Jika masih loop, hapus folder `session/` (atau yang sesuai `SESSION_DIR`) sekali lalu restart, dan gunakan kode `[PAIRING] KODE:` yang paling baru.
 - **Pesan bot tertulis “Menunggu pesan ini…” di chat penerima**: Ini bukan teks bot, melainkan pesan WhatsApp yang gagal didekripsi. Bot memakai Baileys v7 (LID-native) dan tetap mengarahkan kiriman `@lid` ke nomor telepon asli bila pemetaannya tersedia (`data/lidmap.json`). Jika masih muncul, minta penerima mengirim pesan baru ke bot agar pemetaan LID→nomor terbentuk, lalu balas lagi. Setelah upgrade dari Baileys 6.7.x, jika sesi lama bermasalah, pairing ulang sekali (QR/kode) lalu kirim pesan baru.
 - **Log `No session found to decrypt message` / `transaction failed, rolling back`**: Ini race normal saat pesan grup tiba sebelum SenderKey dibagikan, termasuk varian `forbidden`. WhatsApp otomatis mengirim ulang sesi/pesan, jadi tidak perlu tindakan. Error ini tidak lagi memicu notifikasi “Error Tsukasa” ke owner, tetapi tetap tercatat di log panel untuk diagnosis. Error unduh media seperti `Cannot derive from empty media key` (media sudah kedaluwarsa/tidak punya kunci) juga tidak lagi memicu notifikasi owner.
 - **TikTok kena WAF / 403 terus**: Coba `TIKTOK_JINA_KEY` (gratis di jina.ai) agar fallback Jina lebih stabil, atau isi `TIKTOK_PROXY_URLS` dengan proxy residential. Scraper lokal bisa dimatikan sementara lewat `TIKTOK_LOCAL_ENABLED=false` supaya bot langsung memakai Jina/TikWM. Kalau hanya satu akun yang gagal, cek apakah akun tersebut private/rename.

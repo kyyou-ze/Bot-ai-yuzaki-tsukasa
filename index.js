@@ -272,6 +272,9 @@ async function main() {
   let reconnectTimer = null;
   let currentSock = null;
   let shuttingDown = false;
+  // Dipakai lintas reconnect: 401 sesudah pair-success tidak boleh langsung
+  // dianggap logout sungguhan (server meminta restart koneksi setelah pairing).
+  let lastPairSuccessAt = 0;
 
   const messageQueue = new TaskQueue({
     concurrency: Math.max(1, Number(process.env.MSG_CONCURRENCY) || 4),
@@ -296,6 +299,32 @@ async function main() {
 
     const { state, saveCreds } = await useMultiFileAuthState(cfg.sessionDir);
     hardenAuthState(baileys, state, cfg.sessionDir);
+
+    // Baileys mengisi `creds.me` di requestPairingCode() SEBELUM WhatsApp
+    // mengonfirmasi kode. Kalau kredensial setengah jadi ini ikut tersimpan,
+    // reconnect berikutnya mencoba login sebagai perangkat yang belum terdaftar
+    // -> 401 -> reset sesi -> minta kode lagi (loop). Karena itu creds hanya
+    // ditulis ke disk setelah pairing benar-benar berhasil (isNewLogin/open).
+    // Baileys (v6 maupun v7) selalu menulis `account` saat pair-success.
+    // Jadi `me` tanpa `account` pasti kredensial setengah jadi dari
+    // requestPairingCode(), bukan sesi valid.
+    const stalePairing = Boolean(state.creds.me && !state.creds.account);
+    if (stalePairing) {
+      delete state.creds.me;
+      delete state.creds.pairingCode;
+      await saveCreds();
+      log.warn('[WA] Kredensial pairing yang belum selesai dibersihkan; akan minta kode/QR baru.');
+    }
+    let pairingPending = !state.creds.me?.id;
+    let credsSaveQueue = Promise.resolve();
+    const saveCredsSafely = () => {
+      if (pairingPending) return Promise.resolve();
+      credsSaveQueue = credsSaveQueue
+        .then(() => saveCreds())
+        .catch((err) => log.warn('[WA] gagal menyimpan creds:', err.message));
+      return credsSaveQueue;
+    };
+
     let pairingRequested = false;
     let pairingRequestedAt = 0;
 
@@ -374,10 +403,19 @@ async function main() {
       })
       .catch((err) => log.error('[TIKTOK] gagal sinkron akun verif:', err.message));
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', saveCredsSafely);
 
-    sock.ev.on('connection.update', (update) => {
-      const { connection, lastDisconnect, qr } = update || {};
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr, isNewLogin } = update || {};
+
+      // pair-success sudah diterima WhatsApp: kredensial boleh disimpan.
+      if (isNewLogin) {
+        pairingPending = false;
+        lastPairSuccessAt = Date.now();
+        // Jangan await di sini: emit listener tidak ditunggu EventEmitter,
+        // supaya handler 'open'/'close' tidak bisa interleaving.
+        saveCredsSafely();
+      }
 
       if (qr) {
         if (cfg.pairingNumber) {
@@ -407,6 +445,11 @@ async function main() {
                     Math.round(refreshMs / 1000) +
                     ' detik.'
                 );
+                // Tulis langsung ke stdout supaya kode tetap terlihat walau
+                // LOG_LEVEL di-set di atas "info" di panel hosting.
+                process.stdout.write(
+                  `\n[PAIRING] KODE: ${code} | ${cfg.pairingNumber} | masukkan segera di WhatsApp\n\n`
+                );
               })
               .catch((err) => {
                 // Biarkan QR berikutnya mencoba minta kode baru.
@@ -423,6 +466,10 @@ async function main() {
       }
 
       if (connection === 'open') {
+        if (pairingPending) {
+          pairingPending = false;
+          saveCredsSafely();
+        }
         waReady = true;
         reconnectAttempts = 0;
         metrics.setGauge('waReady', 1);
@@ -488,7 +535,36 @@ async function main() {
           lastDisconnect.error.output &&
           lastDisconnect.error.output.statusCode;
 
+        // Pastikan write kredensial terakhir selesai sebelum folder sesi
+        // dipindahkan, supaya sesi yang baru saja berhasil tidak ikut hilang.
+        await credsSaveQueue.catch(() => {});
+
+        const justPaired = lastPairSuccessAt > 0 && Date.now() - lastPairSuccessAt < 60 * 1000;
+        const restartPairing = () => {
+          reconnectAttempts = 0;
+          metrics.setGauge('reconnectAttempts', 0);
+          if (reconnectTimer) return;
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            startSocket().catch((err) => {
+              log.error('[WA] gagal memulai pairing baru:', err.message);
+              setTimeout(() => startSocket().catch(() => {}), 5000);
+            });
+          }, 1500);
+        };
+
         if (statusCode === DisconnectReason.loggedOut) {
+          // 401 saat kode belum dikonfirmasi (atau baru saja dikonfirmasi)
+          // bukan logout sungguhan. Baileys memakai creds.me sementara untuk
+          // login. Cukup reconnect dengan sesi bersih, jangan pindahkan folder
+          // karena itu yang menyebabkan loop permintaan kode terus.
+          if (pairingPending || justPaired) {
+            log.warn(
+              '[WA] 401 saat pairing belum selesai/baru selesai. Sesi tidak direset; minta kode/QR baru.'
+            );
+            restartPairing();
+            return;
+          }
           log.error('[WA] Sesi logout: perangkat tidak lagi tertaut.');
           if (!SESSION_RESET_ON_LOGOUT) {
             log.error(
@@ -510,16 +586,7 @@ async function main() {
           } else {
             log.warn('[WA] Folder sesi belum ada. Lanjut pairing baru (QR/kode).');
           }
-          reconnectAttempts = 0;
-          metrics.setGauge('reconnectAttempts', 0);
-          if (reconnectTimer) return;
-          reconnectTimer = setTimeout(() => {
-            reconnectTimer = null;
-            startSocket().catch((err) => {
-              log.error('[WA] gagal memulai pairing baru:', err.message);
-              setTimeout(() => startSocket().catch(() => {}), 5000);
-            });
-          }, 1500);
+          restartPairing();
           return;
         }
 
@@ -533,10 +600,19 @@ async function main() {
           2000 * Math.pow(2, Math.max(0, reconnectAttempts - 1))
         );
         const jitter = Math.floor(expDelay * (Math.random() * 0.2 - 0.1));
-        const delay = Math.max(1000, Math.min(maxDelayMs, expDelay + jitter));
+        // Saat masih menunggu pairing, jangan pakai backoff panjang: user sedang
+        // menunggu kode/QR, jadi sambung kembali cepat dengan sesi yang bersih.
+        const delay =
+          pairingPending || justPaired
+            ? 1500
+            : Math.max(1000, Math.min(maxDelayMs, expDelay + jitter));
         metrics.setGauge('reconnectAttempts', reconnectAttempts);
         metrics.setGauge('reconnectDelayMs', delay);
-        log.warn(`[WA] Terputus (code=${statusCode || '?'}). Reconnect dalam ${delay}ms...`);
+        if (pairingPending || justPaired) {
+          log.info(`[WA] Terputus saat pairing (code=${statusCode || '?'}). Reconnect dalam ${delay}ms...`);
+        } else {
+          log.warn(`[WA] Terputus (code=${statusCode || '?'}). Reconnect dalam ${delay}ms...`);
+        }
         if (reconnectTimer) return;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
