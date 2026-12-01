@@ -2,7 +2,8 @@
 
 const log = require('../logger');
 const wa = require('../wa');
-const { isAudioStickerMessage } = require('../audiosticker-detect');
+const { isAudioStickerMessage, audioStickerHash } = require('../audiosticker-detect');
+const { analyzeAudioSticker } = require('../audiosticker-analyze');
 const { isGroupJid, jidUser, onlyDigits } = require('../util');
 
 const TICK_MS = 30 * 1000;
@@ -10,6 +11,10 @@ const META_CACHE_MS = 5 * 60 * 1000;
 const SPAM_WINDOW_MS = 10 * 1000;
 const SPAM_LIMIT = 8;
 const SPAM_NOTIFY_MS = 30 * 1000;
+const TRAP_CACHE_MS = 10 * 60 * 1000;
+// Batas hash stiker trap yang disimpan per grup. Cukup untuk menahan stiker
+// populer tanpa membuat database grup membengkak.
+const TRAP_HASH_LIMIT = 200;
 
 const COMMANDS = new Set([
   'jadwal',
@@ -125,6 +130,7 @@ class GroupGuard {
     this.spam = new Map();
     this.spamNotifyAt = new Map();
     this.failureLogAt = new Map();
+    this.trapCache = new Map();
   }
 
   static isCommand(name) {
@@ -474,13 +480,28 @@ class GroupGuard {
         await this.reply(
           m,
           on
-            ? '✅ Anti-sticker-trap diaktifkan. Stiker bersuara dari member dihapus otomatis.'
+            ? '✅ Anti-sticker-trap diaktifkan. Stiker bersuara akan dianalisis AI; yang tidak pantas dihapus otomatis.'
             : '⏹️ Anti-sticker-trap dinonaktifkan.'
         );
         await this.logAction(
           chat,
           `Antitrap ${on ? 'aktif' : 'nonaktif'} oleh ${bare(sender)}`
         );
+        return true;
+      }
+
+      if (['mode', 'filter', 'tipe'].includes(sub)) {
+        const mode = ['all', 'semua', 'blokir'].includes((parts[1] || '').toLowerCase())
+          ? 'all'
+          : 'ai';
+        await this.store.setGroupGuard(chat, { antitrapMode: mode });
+        await this.reply(
+          m,
+          mode === 'all'
+            ? '🛡️ Mode antitrap: *all*. Semua stiker bersuara dari member langsung dihapus tanpa dianalisis AI.'
+            : '🤖 Mode antitrap: *ai*. Stiker bersuara dianalisis 5 detik oleh Gemini; hanya yang tidak pantas dihapus.'
+        );
+        await this.logAction(chat, `Mode antitrap ${mode} oleh ${bare(sender)}`);
         return true;
       }
 
@@ -508,18 +529,84 @@ class GroupGuard {
         return true;
       }
 
+      if (['listtrap', 'traplist', 'daftartrap', 'trap'].includes(sub)) {
+        const hashes = this.trapHashesOf(state);
+        const lines = [`*Daftar stiker trap* (${hashes.length}/${TRAP_HASH_LIMIT})`];
+        if (!hashes.length) {
+          lines.push('• (kosong)');
+        } else {
+          hashes.slice(0, 30).forEach((x, i) => {
+            const when = new Date(Number(x.t) || Date.now()).toLocaleString('id-ID', {
+              timeZone: this.cfg.timezone || 'Asia/Jakarta',
+              day: '2-digit',
+              month: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+            });
+            lines.push(`${i + 1}. \`${x.h.slice(0, 8)}\`${x.c ? ` • ${x.c}` : ''} • ${when}`);
+          });
+          if (hashes.length > 30) lines.push(`… dan ${hashes.length - 30} stiker lain`);
+        }
+        lines.push(
+          '',
+          'Stiker di daftar ini dihapus otomatis tanpa dikirim ke AI lagi.',
+          'Hapus satu : !antitrap deltrap <id>',
+          'Hapus semua: !antitrap cleartrap'
+        );
+        await this.reply(m, lines.join('\n'));
+        return true;
+      }
+
+      if (['cleartrap', 'resettrap', 'hapustrap', 'trapclear'].includes(sub)) {
+        const count = this.trapHashesOf(state).length;
+        await this.store.setGroupGuard(chat, { trapHashes: [] });
+        await this.reply(
+          m,
+          count
+            ? `🧹 ${count} hash stiker trap dihapus. Stiker itu akan dianalisis ulang kalau dikirim lagi.`
+            : 'ℹ️ Daftar stiker trap memang masih kosong.'
+        );
+        await this.logAction(chat, `Hapus ${count} hash trap oleh ${bare(sender)}`);
+        return true;
+      }
+
+      if (['deltrap', 'untrap', 'removetrap', 'traphapus'].includes(sub)) {
+        const id = String(parts[1] || '').trim().toLowerCase();
+        if (!/^[a-f0-9]{4,64}$/.test(id)) {
+          await this.reply(m, 'Format: !antitrap deltrap <id> (minimal 4 karakter, lihat !antitrap listtrap).');
+          return true;
+        }
+        const hashes = this.trapHashesOf(state);
+        const keep = hashes.filter((x) => !x.h.toLowerCase().startsWith(id));
+        const removed = hashes.length - keep.length;
+        if (!removed) {
+          await this.reply(m, `Tidak ada hash trap yang cocok dengan \`${id}\`.`);
+          return true;
+        }
+        await this.store.setGroupGuard(chat, { trapHashes: keep });
+        await this.reply(m, `🗑️ ${removed} hash trap dihapus dari daftar.`);
+        await this.logAction(chat, `Hapus hash trap ${id} oleh ${bare(sender)}`);
+        return true;
+      }
+
       if (['list', 'daftar', 'allowlist'].includes(sub)) {
         const allow = state.trapAllow || [];
         await this.reply(
           m,
           [
-            `Antitrap: *${state.antitrap ? 'aktif' : 'nonaktif'}*`,
+            `Antitrap: *${state.antitrap ? 'aktif' : 'nonaktif'}* (mode ${state.antitrapMode === 'all' ? 'all' : 'ai'})`,
+            `Stiker trap tersimpan: ${this.trapHashesOf(state).length}`,
             'Dikecualikan:',
             ...(allow.length ? allow.map((jid) => `• @${jidUser(jid)}`) : ['• (kosong)']),
             '',
             'Admin grup selalu dikecualikan.',
+            '!antitrap on|off',
+            '!antitrap mode ai|all',
             '!antitrap allow @user',
             '!antitrap unallow @user',
+            '!antitrap listtrap',
+            '!antitrap deltrap <id>',
+            '!antitrap cleartrap',
           ].join('\n')
         );
         return true;
@@ -528,17 +615,21 @@ class GroupGuard {
       await this.reply(
         m,
         [
-          `Antitrap saat ini: *${state.antitrap ? 'aktif' : 'nonaktif'}*`,
+          `Antitrap saat ini: *${state.antitrap ? 'aktif' : 'nonaktif'}* (mode ${state.antitrapMode === 'all' ? 'all' : 'ai'})`,
           `Dikecualikan: ${(state.trapAllow || []).length} orang`,
+          `Stiker trap tersimpan: ${this.trapHashesOf(state).length}`,
           '',
-          'Filter ini menghapus stiker bersuara (field 134) dari member.',
-          'Catatan: suara stiker tidak bisa dianalisis otomatis, jadi semua',
-          'stiker audio diblokir kecuali admin/allowlist.',
+          'Mode ai: potongan 5 detik audio stiker dikirim ke Gemini, lalu',
+          'hanya stiker yang dinilai tidak pantas yang dihapus.',
+          'Mode all: semua stiker bersuara dari member langsung dihapus.',
+          'Stiker yang sudah terbukti trap dihapus otomatis tanpa AI lagi.',
           '',
           '!antitrap on|off',
+          '!antitrap mode ai|all',
           '!antitrap allow @user',
           '!antitrap unallow @user',
           '!antitrap list',
+          '!antitrap listtrap | deltrap <id> | cleartrap',
         ].join('\n')
       );
       return true;
@@ -618,7 +709,8 @@ class GroupGuard {
           '*Moderasi Grup*',
           `Antilink : ${state.antilink ? 'aktif' : 'nonaktif'}`,
           `Antispam : ${state.antispam ? 'aktif' : 'nonaktif'}`,
-          `Antitrap : ${state.antitrap ? 'aktif' : 'nonaktif'}`,
+          `Antitrap : ${state.antitrap ? 'aktif' : 'nonaktif'} (${state.antitrapMode === 'all' ? 'all' : 'ai'})`,
+          `Trap list: ${this.trapHashesOf(state).length} stiker`,
           `Jadwal   : ${state.schedule && state.schedule.enabled ? 'aktif' : 'nonaktif'}`,
           `Allowlist: ${(state.linkAllow || []).length} domain`,
           `Warn max : ${this.warnLimit(state)}`,
@@ -628,7 +720,9 @@ class GroupGuard {
           '!antilink allow domain.com',
           '!antispam on|off',
           '!antitrap on|off',
+          '!antitrap mode ai|all',
           '!antitrap allow @user',
+          '!antitrap listtrap | deltrap <id> | cleartrap',
           '!jadwal buka 06:00',
           '!jadwal tutup 22:00',
           '!jadwal weekend on|off',
@@ -655,9 +749,59 @@ class GroupGuard {
       `Zona   : ${this.cfg.timezone || 'Asia/Jakarta'}`,
       `Hari   : ${s.weekendOnly ? 'Sabtu & Minggu' : 'setiap hari'}`,
       `Antilink: ${state.antilink ? 'aktif' : 'nonaktif'} | Antispam: ${state.antispam ? 'aktif' : 'nonaktif'}`,
-      `Antitrap: ${state.antitrap ? 'aktif' : 'nonaktif'} | Pengecualian: ${(state.trapAllow || []).length}`,
+      `Antitrap: ${state.antitrap ? 'aktif' : 'nonaktif'} (${state.antitrapMode === 'all' ? 'all' : 'ai'}) | Pengecualian: ${(state.trapAllow || []).length}`,
       `Allowlist: ${(state.linkAllow || []).length ? state.linkAllow.join(', ') : '(kosong)'}`,
     ].join('\n');
+  }
+
+  trapHashesOf(state) {
+    const list = state && Array.isArray(state.trapHashes) ? state.trapHashes : [];
+    return list.filter((x) => x && typeof x.h === 'string' && x.h);
+  }
+
+  findTrapHash(state, hash) {
+    if (!hash) return null;
+    return this.trapHashesOf(state).find((x) => x.h === hash) || null;
+  }
+
+  /** Simpan hash stiker yang sudah terbukti trap agar kiriman berikutnya langsung dihapus. */
+  async rememberTrapHash(chat, hash, category) {
+    if (!hash) return;
+    const cur = this.store.getGroupGuard(chat);
+    const list = this.trapHashesOf(cur).filter((x) => x.h !== hash);
+    list.unshift({
+      h: hash,
+      c: String(category || '').slice(0, 40),
+      t: Date.now(),
+    });
+    await this.store.setGroupGuard(chat, {
+      trapHashes: list.slice(0, TRAP_HASH_LIMIT),
+    });
+  }
+
+  /** Analisis stiker audio dengan cache per ID pesan (hindari dobel proses). */
+  async checkAudioTrap(m) {
+    const id = m && m.key && m.key.id ? String(m.key.id) : '';
+    if (id) {
+      const hit = this.trapCache.get(id);
+      if (hit && Date.now() - hit.at < TRAP_CACHE_MS) return hit.verdict;
+    }
+    let verdict;
+    try {
+      verdict = await analyzeAudioSticker(m);
+    } catch (err) {
+      verdict = { ok: false, unsafe: false, error: err.message || String(err) };
+    }
+    if (!verdict || typeof verdict !== 'object') {
+      verdict = { ok: false, unsafe: false, error: 'hasil analisis tidak valid' };
+    }
+    if (id) {
+      this.trapCache.set(id, { at: Date.now(), verdict });
+      if (this.trapCache.size > 300) {
+        this.trapCache.delete(this.trapCache.keys().next().value);
+      }
+    }
+    return verdict;
   }
 
   async handleMessage(sock, m, content, text) {
@@ -707,13 +851,34 @@ class GroupGuard {
     const who = await this.participantInfo(sock, chat, sender);
     if (who.admin) return false;
 
-    // Anti-sticker-trap: hapus stiker bersuara dari member biasa. Admin dan
-    // sender yang masuk allowlist dikecualikan.
+    // Anti-sticker-trap: audit stiker bersuara dari member biasa.
+    // Hash stiker yang sudah terbukti trap disimpan per grup, jadi kiriman
+    // berikutnya langsung dihapus tanpa memanggil AI lagi.
     if (audioTrap) {
       const trusted = (state.trapAllow || []).some((jid) => sameUser(jid, sender));
       if (!trusted) {
-        await this.punish(sock, chat, m, sender, 'stiker audio yang dilarang');
-        return true;
+        const hash = audioStickerHash(m);
+        const known = this.findTrapHash(state, hash);
+        if (known) {
+          const detail = known.c ? ` (${known.c})` : '';
+          await this.punish(sock, chat, m, sender, `stiker trap dikenal${detail}`);
+          return true;
+        }
+
+        const mode = state.antitrapMode === 'all' ? 'all' : 'ai';
+        let verdict = { ok: true, unsafe: true, category: 'mode all', reason: '' };
+        if (mode === 'ai') {
+          verdict = await this.checkAudioTrap(m);
+          if (!verdict.ok) {
+            log.warn('[GUARD] analisis antitrap gagal:', verdict.error);
+          }
+        }
+        if (verdict.unsafe) {
+          await this.rememberTrapHash(chat, hash, verdict.category);
+          const detail = verdict.category ? ` (${verdict.category})` : '';
+          await this.punish(sock, chat, m, sender, `stiker audio tidak pantas${detail}`);
+          return true;
+        }
       }
     }
 

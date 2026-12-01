@@ -9,6 +9,7 @@ let keyIndex = 0;
 
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash-lite';
 const MODERATION_MODEL = process.env.GEMINI_MODERATION_MODEL || 'gemini-3.5-flash-lite';
+const AUDIO_MODEL = process.env.GEMINI_AUDIO_MODEL || MODERATION_MODEL;
 const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 
 function init(cfg) {
@@ -156,6 +157,86 @@ async function transcribe(audioBuffer, mime) {
     if (status === 200 && text) return text;
   }
   return '';
+}
+
+// Klasifikasi audio stiker untuk fitur antitrap. Audio sudah dipotong pendek
+// oleh src/audiosticker-analyze.js supaya hemat kuota dan cepat diproses.
+const AUDIO_TRAP_SYSTEM = [
+  'Kamu moderator audio untuk grup WhatsApp.',
+  'Dengarkan audio stiker yang dikirim member, lalu nilai apakah isinya tidak pantas.',
+  'Kategori tidak pantas: desahan/erotis, suara seksual, pornografi audio,',
+  'ujaran kebencian, ancaman, atau suara provokatif yang jelas melanggar norma.',
+  'Musik, suara lucu, efek suara, suara hewan, dan percakapan biasa dianggap aman.',
+  'Jawab HANYA JSON tanpa markdown:',
+  '{"unsafe":true|false,"category":"singkat","reason":"alasan singkat maksimal 120 karakter"}',
+].join('\n');
+
+/**
+ * @param {Buffer} audioBuffer
+ * @param {string} mime
+ * @returns {Promise<{ok:boolean, unsafe:boolean, category?:string, reason?:string, error?:string}>}
+ */
+async function classifyAudioSticker(audioBuffer, mime) {
+  if (!audioBuffer || !audioBuffer.length) {
+    return { ok: false, unsafe: false, error: 'audio kosong' };
+  }
+  const mt = mime || 'audio/ogg';
+  const b64 = audioBuffer.toString('base64');
+  const attempts = Math.max(1, allKeys().length);
+  let lastStatus = 0;
+
+  for (let i = 0; i < attempts; i++) {
+    const key = nextKey();
+    if (!key) break;
+    const body = {
+      system_instruction: { role: 'system', parts: [{ text: AUDIO_TRAP_SYSTEM }] },
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: 'Nilai audio stiker berikut.' },
+            { inlineData: { mimeType: mt, data: b64 } },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+    };
+    const { text, status } = await send(key, body, 45000, AUDIO_MODEL);
+    lastStatus = status;
+    if (status !== 200 || !text) continue;
+
+    const parsed = parseJsonObject(text);
+    if (!parsed) {
+      return { ok: false, unsafe: false, error: 'jawaban AI bukan JSON valid' };
+    }
+    const category = String(parsed.category || '')
+      .replace(/[^\w\s-]/g, '')
+      .trim()
+      .slice(0, 40);
+    const reason = String(parsed.reason || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160);
+    return {
+      ok: true,
+      unsafe: parsed.unsafe === true,
+      category,
+      reason,
+    };
+  }
+
+  log.error(`[LLM] Gagal klasifikasi audio stiker (status terakhir: ${lastStatus}).`);
+  return { ok: false, unsafe: false, error: `AI tidak merespons (status ${lastStatus})` };
+}
+
+function parseJsonObject(text) {
+  const raw = normalizeJson(text);
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 // ---------------- Persona ----------------
@@ -390,6 +471,7 @@ module.exports = {
   askTextAsTsukasa,
   askVision,
   transcribe,
+  classifyAudioSticker,
   askAsPersona,
   summarizeOwnerMemory,
   moderate,
