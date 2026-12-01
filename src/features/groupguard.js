@@ -2,6 +2,7 @@
 
 const log = require('../logger');
 const wa = require('../wa');
+const { isAudioStickerMessage } = require('../audiosticker-detect');
 const { isGroupJid, jidUser, onlyDigits } = require('../util');
 
 const TICK_MS = 30 * 1000;
@@ -15,6 +16,8 @@ const COMMANDS = new Set([
   'jadwalgrup',
   'antilink',
   'antispam',
+  'antitrap',
+  'antistickertrap',
   'moderasi',
   'resetwarn',
   'mute',
@@ -463,6 +466,84 @@ class GroupGuard {
       return true;
     }
 
+    if (name === 'antitrap' || name === 'antistickertrap') {
+      const on = ['on', 'aktif', 'aktifkan', 'nyala', '1'].includes(sub);
+      const off = ['off', 'mati', 'nonaktif', 'nonaktifkan', '0'].includes(sub);
+      if (on || off) {
+        await this.store.setGroupGuard(chat, { antitrap: on });
+        await this.reply(
+          m,
+          on
+            ? '✅ Anti-sticker-trap diaktifkan. Stiker bersuara dari member dihapus otomatis.'
+            : '⏹️ Anti-sticker-trap dinonaktifkan.'
+        );
+        await this.logAction(
+          chat,
+          `Antitrap ${on ? 'aktif' : 'nonaktif'} oleh ${bare(sender)}`
+        );
+        return true;
+      }
+
+      if (['allow', 'izinkan', 'add', 'tambah'].includes(sub)) {
+        const target = this.targetOf(m) || targetFromParts(parts.slice(1));
+        if (!target) {
+          await this.reply(m, 'Format: !antitrap allow @pengguna (atau reply pesannya).');
+          return true;
+        }
+        const allow = [...new Set([...(state.trapAllow || []), bare(target)])];
+        await this.store.setGroupGuard(chat, { trapAllow: allow });
+        await this.reply(m, `✅ @${jidUser(target)} dikecualikan dari filter antitrap.`, [target]);
+        return true;
+      }
+
+      if (['unallow', 'hapus', 'remove', 'del'].includes(sub)) {
+        const target = this.targetOf(m) || targetFromParts(parts.slice(1));
+        if (!target) {
+          await this.reply(m, 'Format: !antitrap unallow @pengguna.');
+          return true;
+        }
+        const allow = (state.trapAllow || []).filter((jid) => !sameUser(jid, target));
+        await this.store.setGroupGuard(chat, { trapAllow: allow });
+        await this.reply(m, `🗑️ @${jidUser(target)} dikeluarkan dari allowlist antitrap.`, [target]);
+        return true;
+      }
+
+      if (['list', 'daftar', 'allowlist'].includes(sub)) {
+        const allow = state.trapAllow || [];
+        await this.reply(
+          m,
+          [
+            `Antitrap: *${state.antitrap ? 'aktif' : 'nonaktif'}*`,
+            'Dikecualikan:',
+            ...(allow.length ? allow.map((jid) => `• @${jidUser(jid)}`) : ['• (kosong)']),
+            '',
+            'Admin grup selalu dikecualikan.',
+            '!antitrap allow @user',
+            '!antitrap unallow @user',
+          ].join('\n')
+        );
+        return true;
+      }
+
+      await this.reply(
+        m,
+        [
+          `Antitrap saat ini: *${state.antitrap ? 'aktif' : 'nonaktif'}*`,
+          `Dikecualikan: ${(state.trapAllow || []).length} orang`,
+          '',
+          'Filter ini menghapus stiker bersuara (field 134) dari member.',
+          'Catatan: suara stiker tidak bisa dianalisis otomatis, jadi semua',
+          'stiker audio diblokir kecuali admin/allowlist.',
+          '',
+          '!antitrap on|off',
+          '!antitrap allow @user',
+          '!antitrap unallow @user',
+          '!antitrap list',
+        ].join('\n')
+      );
+      return true;
+    }
+
     if (name === 'resetwarn') {
       if (sub === 'all' || sub === 'semua') {
         const warns = this.store.listWarns(chat);
@@ -537,6 +618,7 @@ class GroupGuard {
           '*Moderasi Grup*',
           `Antilink : ${state.antilink ? 'aktif' : 'nonaktif'}`,
           `Antispam : ${state.antispam ? 'aktif' : 'nonaktif'}`,
+          `Antitrap : ${state.antitrap ? 'aktif' : 'nonaktif'}`,
           `Jadwal   : ${state.schedule && state.schedule.enabled ? 'aktif' : 'nonaktif'}`,
           `Allowlist: ${(state.linkAllow || []).length} domain`,
           `Warn max : ${this.warnLimit(state)}`,
@@ -545,6 +627,8 @@ class GroupGuard {
           '!antilink on|off',
           '!antilink allow domain.com',
           '!antispam on|off',
+          '!antitrap on|off',
+          '!antitrap allow @user',
           '!jadwal buka 06:00',
           '!jadwal tutup 22:00',
           '!jadwal weekend on|off',
@@ -571,6 +655,7 @@ class GroupGuard {
       `Zona   : ${this.cfg.timezone || 'Asia/Jakarta'}`,
       `Hari   : ${s.weekendOnly ? 'Sabtu & Minggu' : 'setiap hari'}`,
       `Antilink: ${state.antilink ? 'aktif' : 'nonaktif'} | Antispam: ${state.antispam ? 'aktif' : 'nonaktif'}`,
+      `Antitrap: ${state.antitrap ? 'aktif' : 'nonaktif'} | Pengecualian: ${(state.trapAllow || []).length}`,
       `Allowlist: ${(state.linkAllow || []).length ? state.linkAllow.join(', ') : '(kosong)'}`,
     ].join('\n');
   }
@@ -580,6 +665,9 @@ class GroupGuard {
     if (!isGroupJid(chat)) return false;
     const sender = m.key.participant || chat;
     const state = this.store.getGroupGuard(chat);
+    // Stiker audio (field 134) tidak dikenal Baileys rc14, jadi deteksinya
+    // memakai marker dari src/audiosticker-detect.js yang dipasang saat start.
+    const audioTrap = Boolean(state.antitrap && isAudioStickerMessage(m, content));
 
     // Mute tetap berlaku walau antilink/antispam dimatikan. WhatsApp tidak
     // punya mute native untuk member, jadi pesan mereka dihapus otomatis.
@@ -614,10 +702,20 @@ class GroupGuard {
       }
     }
 
-    if (!state.antilink && !state.antispam) return false;
+    if (!state.antilink && !state.antispam && !audioTrap) return false;
 
     const who = await this.participantInfo(sock, chat, sender);
     if (who.admin) return false;
+
+    // Anti-sticker-trap: hapus stiker bersuara dari member biasa. Admin dan
+    // sender yang masuk allowlist dikecualikan.
+    if (audioTrap) {
+      const trusted = (state.trapAllow || []).some((jid) => sameUser(jid, sender));
+      if (!trusted) {
+        await this.punish(sock, chat, m, sender, 'stiker audio yang dilarang');
+        return true;
+      }
+    }
 
     if (state.antilink) {
       const blocked = findUrls(text).filter(

@@ -18,6 +18,7 @@ const { PeraturanFeature } = require('./features/peraturan');
 const { GroupTools } = require('./features/grouptools');
 const PersonalMemoryFeature = require('./features/personalmemory');
 const { GroupGuard } = require('./features/groupguard');
+const { isAudioStickerMessage } = require('./audiosticker-detect');
 const { NewsFeature } = require('./features/news');
 const { ConfigFeature } = require('./features/configcmd');
 const { UpdateFeature } = require('./features/updatecmd');
@@ -961,8 +962,13 @@ class Router {
     }
     if (chat === 'status@broadcast') return;
 
-    const content = wa.contentOf(m);
-    if (!content) return;
+    const rawContent = wa.contentOf(m);
+    // Audio sticker (field 134) dibuang Baileys rc14, jadi isinya bisa kosong
+    // walau pesannya nyata. Jangan berhenti di sini supaya .antitrap sempat
+    // memeriksa marker dari src/audiosticker-detect.js.
+    const audioSticker = isAudioStickerMessage(m, rawContent);
+    if (!rawContent && !audioSticker) return;
+    const content = rawContent || {};
 
     let txt = extractText(m, content);
     const origTxt = txt;
@@ -1109,6 +1115,26 @@ class Router {
     // tetapi teks berawalan "!" yang bukan perintah tetap ikut dimoderasi.
     if (!knownCmd && !isOwner && isGroupJid(chat) && !kaguya.hasCommand(cmdName)) {
       if (await this.guard.handleMessage(this.sock, m, content, origTxt)) return;
+    }
+
+    // Lanjutan sesi Audio Sticker: kiriman audio/video biasa (tanpa command)
+    // diteruskan ke plugin .saudio yang sedang aktif. wrapClassic menolak
+    // pesan tanpa command, jadi jalur ini dipasang terpisah.
+    if (!isCmd && typeof globalThis.__audioStickerPassive === 'function') {
+      try {
+        const serialized = await kaguya.serializeMessage(this.sock, m);
+        if (serialized) {
+          const handled = await globalThis.__audioStickerPassive({
+            sock: this.sock,
+            m: serialized,
+            raw: m,
+            reply: (text) => wa.sendText(chat, text, m),
+          });
+          if (handled) return;
+        }
+      } catch (err) {
+        log.warn('[AUDIOSTICKER] lanjutan sesi gagal:', err.message);
+      }
     }
 
     // Auto sticker (fitur ALYA): foto/video member otomatis jadi sticker.

@@ -187,7 +187,7 @@ const FEATURES = [
   {
     key: 'moderation',
     label: 'Moderasi & Admin',
-    description: 'Peraturan, antilink, antispam, mute, jadwal, dan mode grup.',
+    description: 'Peraturan, antilink, antispam, antitrap, mute, jadwal, dan mode grup.',
     commands: [
       'peraturan',
       'rules',
@@ -195,6 +195,8 @@ const FEATURES = [
       'jadwalgrup',
       'antilink',
       'antispam',
+      'antitrap',
+      'antistickertrap',
       'moderasi',
       'resetwarn',
       'mute',

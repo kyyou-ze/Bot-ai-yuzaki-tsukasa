@@ -140,6 +140,14 @@ async function main() {
     process.exit(1);
   }
   wa.setBaileys(baileys);
+  // Baileys rc14 membuang field 134 (audioStickerMessage) saat decode, jadi
+  // pesan stiker bersuara masuk terlihat kosong. Pasang marker lebih awal
+  // sebelum socket dibuat supaya filter .antitrap bisa mendeteksinya.
+  try {
+    require('./src/audiosticker-detect').patchAudioStickerDecode(baileys);
+  } catch (err) {
+    log.warn('[WA] gagal memasang deteksi audio sticker:', err.message);
+  }
   const makeWASocket = baileys.default || baileys.makeWASocket;
   const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = baileys;
 

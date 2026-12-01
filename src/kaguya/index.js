@@ -538,6 +538,17 @@ function prefixesFor(cfg) {
   return ['.', '!', '/'];
 }
 
+/**
+ * Ubah WAMessage mentah menjadi objek yang dipakai plugin (m.chat, m.sender,
+ * m.quoted, dll). Dipakai router untuk melanjutkan sesi plugin pasif yang
+ * tidak lewat jalur command, misalnya Audio Sticker.
+ */
+async function serializeMessage(sock, raw) {
+  const { wa } = await ensureRuntime();
+  if (!wa || typeof wa.serialize !== 'function') return null;
+  return wa.serialize(sock, raw);
+}
+
 function hasCommand(command) {
   return getCatalog().byCommand.has(String(command || '').toLowerCase());
 }
@@ -1328,6 +1339,7 @@ module.exports = {
   getCatalog,
   hasCommand,
   commandEntries,
+  serializeMessage,
   dispatch,
   dispatchPassive,
   formatMenu,
