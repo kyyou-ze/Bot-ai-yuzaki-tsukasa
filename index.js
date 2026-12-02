@@ -149,7 +149,12 @@ async function main() {
     log.warn('[WA] gagal memasang deteksi audio sticker:', err.message);
   }
   const makeWASocket = baileys.default || baileys.makeWASocket;
-  const { useMultiFileAuthState, fetchLatestBaileysVersion, DisconnectReason } = baileys;
+  const {
+    useMultiFileAuthState,
+    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
+    DisconnectReason,
+  } = baileys;
 
   const store = new Store(cfg.stateDb);
   let waReady = false;
@@ -283,6 +288,103 @@ async function main() {
   // Dipakai lintas reconnect: 401 sesudah pair-success tidak boleh langsung
   // dianggap logout sungguhan (server meminta restart koneksi setelah pairing).
   let lastPairSuccessAt = 0;
+  // 405 = server menolak koneksi, umumnya karena versi WA Web yang dipakai
+  // sudah basi. Hitung berturut-turut supaya reconnect tidak menghantam server.
+  let code405Streak = 0;
+
+  // ------------------------------------------------------------------
+  // Resolusi versi WhatsApp Web
+  // ------------------------------------------------------------------
+  // fetchLatestBaileysVersion() membaca versi dari repo Baileys dan bisa
+  // tertinggal dari WhatsApp. Sejak 2026 server menolak versi basi dengan
+  // status 405 ("Connection Failure") tepat setelah handshake, sebelum QR
+  // atau pairing code sempat dipakai. fetchLatestWaWebVersion() membaca
+  // sw.js WhatsApp sehingga sesuai dengan yang diminta server.
+  let cachedWaVersion = null;
+  let cachedWaVersionAt = 0;
+  let lastWaVersionAttemptAt = 0;
+  const waVersionTtlMs = Math.max(60, Number(cfg.waVersionTtlSec) || 6 * 60 * 60) * 1000;
+
+  function parseWaVersion(value) {
+    if (Array.isArray(value) && value.length === 3) {
+      const nums = value.map((n) => Number(n));
+      return nums.every((n) => Number.isFinite(n) && n > 0) ? nums : null;
+    }
+    const parts = String(value || '')
+      .split(/[.,\s]+/)
+      .map((n) => Number(n))
+      .filter((n) => Number.isFinite(n));
+    return parts.length === 3 && parts.every((n) => n > 0) ? parts : null;
+  }
+
+  async function resolveWaVersion(force = false) {
+    const forced = parseWaVersion(cfg.waWebVersion);
+    if (forced) {
+      log.info(`[WA] Versi WA Web dari WA_WEB_VERSION: ${forced.join('.')}`);
+      return forced;
+    }
+
+    const now = Date.now();
+    if (!force && cachedWaVersion && now - cachedWaVersionAt < waVersionTtlMs) {
+      return cachedWaVersion;
+    }
+    // Saat 405 berulang, jangan fetch tiap reconnect: cukup sekali per menit.
+    if (force && now - lastWaVersionAttemptAt < 60 * 1000 && cachedWaVersion) {
+      return cachedWaVersion;
+    }
+    lastWaVersionAttemptAt = now;
+
+    const sources = [
+      ['WhatsApp Web', fetchLatestWaWebVersion],
+      ['Baileys', fetchLatestBaileysVersion],
+    ];
+    let fallback = null;
+    for (const [name, fetchVersion] of sources) {
+      if (typeof fetchVersion !== 'function') continue;
+      try {
+        const res = await fetchVersion();
+        const version = parseWaVersion(res && res.version);
+        if (!version) {
+          log.warn(`[WA] ${name} tidak mengembalikan versi yang valid.`);
+          continue;
+        }
+        // isLatest:false berarti fungsi jatuh ke versi bawaan paket. Simpan
+        // sebagai cadangan, tetapi coba sumber berikutnya dulu.
+        if (res && res.isLatest === false) {
+          fallback = fallback || version;
+          continue;
+        }
+        cachedWaVersion = version;
+        cachedWaVersionAt = Date.now();
+        if (name === 'WhatsApp Web') {
+          log.info(`[WA] Versi WA Web terbaru: ${version.join('.')}`);
+        } else {
+          // fetchLatestBaileysVersion membaca repo Baileys dan bisa tertinggal
+          // dari WhatsApp walau melaporkan isLatest:true. Beri peringatan.
+          log.warn(
+            `[WA] Versi dari Baileys: ${version.join('.')} (sw.js WhatsApp tidak terbaca; ` +
+              'jika pairing 405, isi WA_WEB_VERSION manual).'
+          );
+        }
+        return version;
+      } catch (err) {
+        log.warn(`[WA] gagal mengambil versi dari ${name}:`, err.message);
+      }
+    }
+
+    if (fallback) {
+      cachedWaVersion = fallback;
+      cachedWaVersionAt = Date.now();
+      log.warn(
+        `[WA] Tidak bisa memastikan versi terbaru; memakai ${fallback.join('.')}. ` +
+          'Jika pairing tetap 405, isi WA_WEB_VERSION manual.'
+      );
+      return fallback;
+    }
+
+    log.warn('[WA] Semua sumber versi gagal; memakai versi bawaan Baileys.');
+    return null;
+  }
 
   const messageQueue = new TaskQueue({
     concurrency: Math.max(1, Number(process.env.MSG_CONCURRENCY) || 4),
@@ -292,7 +394,7 @@ async function main() {
     },
   });
 
-  async function startSocket() {
+  async function startSocket(forceVersionRefresh = false) {
     // Bersihkan socket lama agar listener-nya tidak ikut memicu reconnect
     // ganda saat koneksi baru sudah aktif.
     if (currentSock) {
@@ -336,12 +438,7 @@ async function main() {
     let pairingRequested = false;
     let pairingRequestedAt = 0;
 
-    let version;
-    try {
-      ({ version } = await fetchLatestBaileysVersion());
-    } catch (err) {
-      log.warn('[WA] gagal cek versi Baileys, pakai default:', err.message);
-    }
+    const version = await resolveWaVersion(forceVersionRefresh);
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),
@@ -480,6 +577,7 @@ async function main() {
         }
         waReady = true;
         reconnectAttempts = 0;
+        code405Streak = 0;
         metrics.setGauge('waReady', 1);
         metrics.setGauge('reconnectAttempts', 0);
         metrics.setGauge('reconnectDelayMs', 0);
@@ -548,18 +646,44 @@ async function main() {
         await credsSaveQueue.catch(() => {});
 
         const justPaired = lastPairSuccessAt > 0 && Date.now() - lastPairSuccessAt < 60 * 1000;
-        const restartPairing = () => {
+        const restartPairing = (forceVersionRefresh = false) => {
           reconnectAttempts = 0;
           metrics.setGauge('reconnectAttempts', 0);
           if (reconnectTimer) return;
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            startSocket().catch((err) => {
+            startSocket(forceVersionRefresh).catch((err) => {
               log.error('[WA] gagal memulai pairing baru:', err.message);
-              setTimeout(() => startSocket().catch(() => {}), 5000);
+              setTimeout(() => startSocket(forceVersionRefresh).catch(() => {}), 5000);
             });
           }, 1500);
         };
+
+        const serverData =
+          lastDisconnect && lastDisconnect.error && lastDisconnect.error.data;
+        const serverDetail =
+          serverData && typeof serverData === 'object'
+            ? [
+                serverData.reason ? `reason=${serverData.reason}` : '',
+                serverData.location ? `location=${serverData.location}` : '',
+              ]
+                .filter(Boolean)
+                .join(', ')
+            : '';
+
+        if (statusCode === 405) {
+          code405Streak += 1;
+          log.error(
+            `[WA] Server menolak koneksi: 405 Connection Failure${serverDetail ? ` (${serverDetail})` : ''}. ` +
+              'Penyebab paling umum: versi WA Web basi. Bot akan mengambil versi terbaru dari WhatsApp.'
+          );
+          log.error(
+            '[WA] Jika 405 terus muncul: set WA_WEB_VERSION manual (contoh WA_WEB_VERSION=2.3000.1045340097), ' +
+              'lalu restart. Pastikan juga PAIRING_NUMBER memakai kode negara tanpa +.'
+          );
+        } else if (statusCode) {
+          code405Streak = 0;
+        }
 
         if (statusCode === DisconnectReason.loggedOut) {
           // 401 saat kode belum dikonfirmasi (atau baru saja dikonfirmasi)
@@ -611,12 +735,16 @@ async function main() {
         // Saat masih menunggu pairing, jangan pakai backoff panjang: user sedang
         // menunggu kode/QR, jadi sambung kembali cepat dengan sesi yang bersih.
         const delay =
-          pairingPending || justPaired
-            ? 1500
-            : Math.max(1000, Math.min(maxDelayMs, expDelay + jitter));
+          statusCode === 405
+            ? Math.min(30000, 5000 * Math.max(1, code405Streak))
+            : pairingPending || justPaired
+              ? 1500
+              : Math.max(1000, Math.min(maxDelayMs, expDelay + jitter));
         metrics.setGauge('reconnectAttempts', reconnectAttempts);
         metrics.setGauge('reconnectDelayMs', delay);
-        if (pairingPending || justPaired) {
+        if (statusCode === 405) {
+          log.info(`[WA] Reconnect dengan versi WA Web terbaru dalam ${delay}ms...`);
+        } else if (pairingPending || justPaired) {
           log.info(`[WA] Terputus saat pairing (code=${statusCode || '?'}). Reconnect dalam ${delay}ms...`);
         } else {
           log.warn(`[WA] Terputus (code=${statusCode || '?'}). Reconnect dalam ${delay}ms...`);
@@ -624,9 +752,9 @@ async function main() {
         if (reconnectTimer) return;
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
-          startSocket().catch((err) => {
+          startSocket(statusCode === 405).catch((err) => {
             log.error('[WA] reconnect gagal:', err.message);
-            setTimeout(() => startSocket().catch(() => {}), 5000);
+            setTimeout(() => startSocket(statusCode === 405).catch(() => {}), 5000);
           });
         }, delay);
       }

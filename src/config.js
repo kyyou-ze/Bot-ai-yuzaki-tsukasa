@@ -90,6 +90,10 @@ function load() {
       30,
       Math.min(900, intEnv(getenv('PAIRING_REFRESH_SEC', '120'), 120))
     ),
+    // Versi WA Web. Kosong = ambil otomatis dari sw.js WhatsApp. Isi manual
+    // (contoh 2.3000.1045340097) hanya jika server terus menolak dengan 405.
+    waWebVersion: String(getenv('WA_WEB_VERSION', '')).trim(),
+    waVersionTtlSec: Math.max(60, intEnv(getenv('WA_VERSION_TTL_SEC', '21600'), 21600)),
     ownerJid: getenv('OWNER_JID', getenv('PAIRING_NUMBER', '')),
     // Pterodactyl memberi port lewat SERVER_PORT. Utamakan itu supaya
     // aplikasi selalu memakai allocation yang diberikan panel.
