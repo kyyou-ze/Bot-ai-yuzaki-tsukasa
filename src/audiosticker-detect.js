@@ -87,23 +87,36 @@ function patchAudioStickerDecode(baileys) {
   if (typeof originalDecode !== 'function') return;
 
   Message.decode = function decodeWithAudioStickerMarker(reader, length) {
-    const start = reader && Number.isFinite(reader.pos) ? reader.pos : -1;
+    // protobufjs menerima Reader ATAU Buffer/Uint8Array. Baileys memanggil
+    // `proto.Message.decode(buffer)`, jadi jangan hanya mengandalkan reader.pos:
+    // pada Buffer, pos tidak ada dan marker tidak akan pernah terpasang.
+    const isReader = Boolean(reader && Number.isFinite(reader.pos));
+    const start = isReader ? reader.pos : 0;
+    const buf = isReader
+      ? reader.buf
+      : reader && reader.buf
+        ? reader.buf
+        : reader;
     const msg = originalDecode.call(this, reader, length);
     try {
-      const end = reader && Number.isFinite(reader.pos) ? reader.pos : -1;
-      if (msg && start >= 0 && end > start && reader.buf) {
-        const payload = findFieldValue(reader.buf, start, end, 134, 2);
-        if (payload) {
-          Object.defineProperty(msg, '__isAudioSticker', {
-            value: true,
-            enumerable: false,
-            configurable: true,
-          });
-          Object.defineProperty(msg, '__audioStickerPayload', {
-            value: payload,
-            enumerable: false,
-            configurable: true,
-          });
+      if (msg && buf && typeof buf.length === 'number') {
+        const end = isReader
+          ? reader.pos
+          : Math.min(buf.length, start + (Number.isFinite(length) ? length : buf.length));
+        if (end > start) {
+          const payload = findFieldValue(Buffer.from(buf), start, end, 134, 2);
+          if (payload) {
+            Object.defineProperty(msg, '__isAudioSticker', {
+              value: true,
+              enumerable: false,
+              configurable: true,
+            });
+            Object.defineProperty(msg, '__audioStickerPayload', {
+              value: payload,
+              enumerable: false,
+              configurable: true,
+            });
+          }
         }
       }
     } catch {

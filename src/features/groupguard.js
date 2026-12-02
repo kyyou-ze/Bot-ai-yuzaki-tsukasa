@@ -873,6 +873,10 @@ class GroupGuard {
             log.warn('[GUARD] analisis antitrap gagal:', verdict.error);
           }
         }
+        log.debug(
+          `[GUARD] antitrap hash=${hash ? hash.slice(0, 8) : '-'} mode=${mode} ` +
+            `unsafe=${Boolean(verdict.unsafe)}${verdict.error ? ` err=${verdict.error}` : ''}`
+        );
         if (verdict.unsafe) {
           await this.rememberTrapHash(chat, hash, verdict.category);
           const detail = verdict.category ? ` (${verdict.category})` : '';
