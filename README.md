@@ -162,6 +162,7 @@ Banner `.sewa` memakai metode yang sama dengan promosi dan menu: **kartu `extern
 │   └── kaguya/index.js   # bridge plugin Kaguya (lazy load + menu/help)
 ├── lib/                  # library & engine plugin Kaguya (ESM)
 ├── plugins/              # plugin Kaguya per kategori (ESM)
+├── agribot/              # server Akar Siaga (dipasang di /api/*, port sama)
 ├── database/             # database runtime (JSON)
 └── README.md
 ```
@@ -1148,6 +1149,34 @@ BOT_PASSIVE_MODE=false
 
 Semua respons menyertakan header CORS. Batasi origin lewat `HTTP_CORS_ORIGIN` (default `*`); isi domain landing page, mis. `https://tsukasa.vercel.app`, agar hanya situs itu yang bisa membaca `/status`.
 
+### Server Akar Siaga (agribot) di port yang sama
+
+Kode server Akar Siaga ada di folder `agribot/` dan **tidak** membuka port sendiri. Endpoint `/api/*`-nya dipasang pada HTTP server bot, jadi satu proses, satu startup file (`index.js`), dan satu allocation panel sudah cukup untuk bot WhatsApp + aplikasi Android Akar Siaga.
+
+Aktif secara bawaan. Variabel penting (lihat `.env.example`):
+
+```env
+AGRIBOT_ENABLED=1
+API_KEY=kunci-panjang-minimal-8-karakter
+PUBLIC_URL=https://panel.domainmu.com
+GEMINI_API_KEY=key-gemini-untuk-asisten-tanaman
+SIMULATOR=0
+```
+
+- Semua endpoint `/api/*` (kecuali root) memakai header `x-api-key: <API_KEY>` — terpisah dari `SEND_API_KEY` milik bot.
+- `PUBLIC_URL` harus URL publik panel (HTTPS) agar log menampilkan **kode sambung** `AKS1...` untuk aplikasi. Tanpa itu, isi URL & API key manual di aplikasi.
+- Data alat disimpan di `agribot/data.json` (sudah di-`.gitignore`). File `agribot/config.json`, `agribot/data.json`, dan `agribot/firebase-service-account.json` tidak boleh ikut ter-commit.
+- Push Firebase memakai `FIREBASE_SA_FILE` (default `agribot/firebase-service-account.json`), Telegram memakai `TG_BOT_TOKEN`, dan ntfy memakai `NTFY_SERVER`.
+- Jika hanya ingin bot WhatsApp tanpa endpoint agribot, set `AGRIBOT_ENABLED=0`. Request `/api/*` akan menjawab `503 agribot nonaktif`.
+- Menjalankan agribot terpisah masih bisa dengan `node agribot/server.js` (butuh port sendiri), tetapi di panel satu allocation gunakan mode gabungan ini.
+
+**Pindah dari panel agribot lama:**
+
+1. Hentikan server agribot lama (jangan biarkan dua server memakai `data.json` yang sama).
+2. Salin `data.json`, `config.json` (bila ada), dan `firebase-service-account.json` dari panel lama ke folder `agribot/` di panel bot. Jangan commit file-file itu.
+3. Di panel bot, isi environment agribot (`API_KEY`, `PUBLIC_URL`, `GEMINI_API_KEY`, `TG_BOT_TOKEN`, dsb.). `PUBLIC_URL` sekarang harus URL panel bot.
+4. Restart bot, lalu buka kode sambung `AKS1...` yang muncul di log `[AGRIBOT]` dan masukkan ke aplikasi (atau perbarui URL server di aplikasi). Tes `GET /api/ai/status` dengan header `x-api-key`.
+
 ### URL HTTPS Publik via Cloudflare Tunnel
 
 Landing page berjalan di HTTPS, jadi API bot juga harus HTTPS. Kalau bot di-host di Pterodactyl tanpa akses root, gunakan Cloudflare Tunnel: bot menjalankan `cloudflared` sebagai proses anak, tanpa membuka port dan tanpa reverse proxy di host.
@@ -1186,6 +1215,7 @@ Binary cloudflared diunduh otomatis sekali ke `data/bin/`. Bila hosting membloki
 - **Log `No session found to decrypt message` / `transaction failed, rolling back`**: Ini race normal saat pesan grup tiba sebelum SenderKey dibagikan, termasuk varian `forbidden`. WhatsApp otomatis mengirim ulang sesi/pesan, jadi tidak perlu tindakan. Error ini tidak lagi memicu notifikasi “Error Tsukasa” ke owner, tetapi tetap tercatat di log panel untuk diagnosis. Error unduh media seperti `Cannot derive from empty media key` (media sudah kedaluwarsa/tidak punya kunci) juga tidak lagi memicu notifikasi owner.
 - **TikTok kena WAF / 403 terus**: Coba `TIKTOK_JINA_KEY` (gratis di jina.ai) agar fallback Jina lebih stabil, atau isi `TIKTOK_PROXY_URLS` dengan proxy residential. Scraper lokal bisa dimatikan sementara lewat `TIKTOK_LOCAL_ENABLED=false` supaya bot langsung memakai Jina/TikWM. Kalau hanya satu akun yang gagal, cek apakah akun tersebut private/rename.
 - **HTTP API tidak bisa diakses**: Pastikan allocation/port benar, aplikasi listen `0.0.0.0`, dan firewall node mengizinkan port tersebut.
+- **Aplikasi Akar Siaga mendapat `401 unauthorized` / `503 agribot nonaktif`**: Samakan header `x-api-key` aplikasi dengan `API_KEY` panel (minimal 8 karakter). `503` berarti `AGRIBOT_ENABLED=0` atau `API_KEY` kosong — cek log `[AGRIBOT]`. Endpoint agribot memakai port bot, jadi `GET /healthz` tetap `ok` walau agribot mati.
 - **Command plugin Kaguya membalas “Plugin gagal dijalankan”**: Biasanya dependency plugin belum terpasang. Jalankan `npm install` ulang, lalu cek log `[KAGUYA]` di panel untuk nama modul yang hilang.
 - **`.menu` / `.me` panjang tidak terkirim**: Teks sekarang dipecah per byte UTF‑8 (batas aman ±3.000 byte per pesan) dan dikirim berurutan. Banner tetap menyatu di potongan pertama dengan thumbnail kecil; bila ditolak, teks dikirim ulang tanpa banner. Cek log `[MENU]`, `[VERIF]`, atau `WA` di panel untuk melihat potongan mana yang gagal.
 - **`.menu` kosong / kategori tidak muncul**: Pastikan folder `plugins/` ikut ter-commit dan `plugins/package.json` berisi `{"type":"module"}`. Katalog dibaca dari source plugin saat pertama kali dipanggil.

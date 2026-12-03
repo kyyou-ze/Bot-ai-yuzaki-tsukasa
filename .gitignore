@@ -30,6 +30,13 @@ data/
 tmp/
 temp/
 
+# ===== Server Akar Siaga (agribot) =====
+# Data & rahasia runtime, jangan di-commit.
+agribot/data.json
+agribot/data.json.tmp
+agribot/config.json
+agribot/firebase-service-account.json
+
 # ===== Logs & runtime =====
 *.log
 logs/

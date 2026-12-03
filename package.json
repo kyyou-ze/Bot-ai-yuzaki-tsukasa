@@ -11,7 +11,7 @@
   },
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && for f in src/*.js src/features/*.js src/kaguya/*.js; do node --check \"$f\" || exit 1; done"
+    "check": "node --check index.js && for f in src/*.js src/features/*.js src/kaguya/*.js agribot/server.js agribot/src/*.js; do node --check \"$f\" || exit 1; done"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "^1.1.0",

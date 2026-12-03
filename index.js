@@ -32,6 +32,7 @@ const { messageCache } = require('./src/messagecache');
 const { TaskQueue } = require('./src/taskqueue');
 const { Router } = require('./src/router');
 const { HttpApi } = require('./src/httpapi');
+const agribot = require('./src/agribot');
 const tunnel = require('./src/tunnel');
 const { Reminders } = require('./src/reminders');
 const { AnimeChannelPoster } = require('./src/features/animechannel');
@@ -269,6 +270,9 @@ async function main() {
 
   const api = new HttpApi(cfg, isReady);
   api.start();
+  // Server Akar Siaga berbagi proses/port dengan bot. Inisialisasi di sini
+  // supaya watchdog, ringkasan harian, dan simulator langsung berjalan.
+  agribot.init();
   // Cloudflare Tunnel opsional: memberi URL HTTPS publik tanpa root/reverse
   // proxy di host. Hanya aktif bila CLOUDFLARE_TUNNEL_TOKEN diisi.
   tunnel.start();

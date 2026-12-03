@@ -7,6 +7,7 @@ const wa = require('./wa');
 const metrics = require('./metrics');
 const { downloadQueue } = require('./downloadqueue');
 const kaguya = require('./kaguya');
+const agribot = require('./agribot');
 const { featureList } = require('./featurescatalog');
 const { version: VERSION } = require('../package.json');
 
@@ -72,7 +73,7 @@ class HttpApi {
     return {
       'Access-Control-Allow-Origin': this.corsOrigin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, X-API-Key',
+      'Access-Control-Allow-Headers': 'Content-Type, X-API-Key, X-Device-Id',
       'Access-Control-Max-Age': '86400',
       Vary: 'Origin',
     };
@@ -210,7 +211,13 @@ class HttpApi {
           'GET /status -> status publik bot (JSON)\n' +
           'GET /metrics -> metrik runtime (JSON)\n' +
           'GET /help -> bantuan ini\n' +
-          'POST/GET /send?to=62xxxx&text=... (Header: X-API-Key)\n'
+          'POST/GET /send?to=62xxxx&text=... (Header: X-API-Key)\n' +
+          '\nAkar Siaga (server agribot, port yang sama):\n' +
+          'GET /api/ai/status (Header: x-api-key)\n' +
+          'POST /api/device/sync (Header: x-api-key, x-device-id)\n' +
+          'GET /api/app/devices | /api/app/state?id= | /api/app/history?id=\n' +
+          'POST /api/app/cmd?id= | /api/app/notify?id= | /api/app/push?id=\n' +
+          'POST /api/app/ai/chat?id= | /api/app/ai/advice?id=\n'
       );
       return;
     }
@@ -229,6 +236,24 @@ class HttpApi {
         downloadQueue: downloadQueue.status(),
       });
       this.send(res, 200, body, 'application/json; charset=utf-8');
+      return;
+    }
+
+    // Server Akar Siaga (agribot) memakai proses dan port yang sama. Semua
+    // endpoint /api/* diteruskan ke handler agribot; autentikasinya memakai
+    // header x-api-key milik API_KEY agribot, terpisah dari SEND_API_KEY bot.
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+      let handled = false;
+      try {
+        handled = await agribot.handleRequest(req, res);
+      } catch (err) {
+        log.error('[AGRIBOT] error:', err.message);
+        if (!res.headersSent) this.send(res, 500, 'agribot error');
+        return;
+      }
+      if (!handled) {
+        this.send(res, 503, `agribot nonaktif: ${agribot.reason() || 'tidak tersedia'}`);
+      }
       return;
     }
 
