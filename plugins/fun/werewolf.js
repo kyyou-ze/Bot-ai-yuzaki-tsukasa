@@ -1,5 +1,6 @@
 import { dioRegister, dioRun, dioWib, persist, rpgUser } from '../../lib/engine/plugins.js'
 import { oneCommand } from '../../lib/engine/plugins.js'
+import { addMute, delMute, listMute, resolveIds, userOf } from '../../lib/core/data.js'
 
 // ───────── logika fitur (sebelumnya di lib/) ─────────
 const feature = (module, exports, require) => {
@@ -13,6 +14,7 @@ const feature = (module, exports, require) => {
         const MIN = 5, MAX = 20
         const T = { lobby: 300000, night: 60000, witch: 25000, hunter: 30000, talk: 60000, vote: 45000 }   // ms (bisa diubah saat pengujian)
         const DAILY_REWARD_CAP = 6
+        const MUTE_TTL = 6 * 60 * 60 * 1000 // pengaman: mute otomatis lepas kalau bot restart di tengah game
 
         const ROLE = {
           werewolf: { n: 'Werewolf', e: '🐺', team: 'wolf', d: 'Tiap malam, bersama sesama werewolf pilih satu warga untuk dimangsa (.wwkill <no> di chat pribadi).' },
@@ -49,7 +51,29 @@ const feature = (module, exports, require) => {
           const gen = ++g.gen; clearTimeout(g.timer)
           g.timer = setTimeout(() => { if (g.gen === gen && games.get(g.chat) === g) Promise.resolve(fn()).catch(e => console.log('[ww] timer', e.message)) }, ms)
         }
-        const kill = (g, p) => { p.alive = false }
+        const idsOfPlayer = async (g, p) => {
+          try {
+            const ids = await resolveIds(g.sock, p.jid, g.meta)
+            if (ids.length) return ids
+          } catch {}
+          return [userOf(p.jid)]
+        }
+        const alreadyMuted = (chat, ids) => listMute(chat).some(e => (e.ids || []).some(i => ids.includes(i)))
+
+        // Pemain yang mati dibisukan di grup (pesan dihapus bot) sampai game selesai.
+        async function muteDead(g, p) {
+          if (!p || !g.mutedByGame || g.mutedByGame.has(p.jid)) return
+          const ids = await idsOfPlayer(g, p)
+          if (alreadyMuted(g.chat, ids)) return // jangan ganggu mute manual yang sudah ada
+          addMute(g.chat, ids, p.jid, MUTE_TTL)
+          const entry = listMute(g.chat).find(e => e.jid === p.jid && (e.ids || []).some(i => ids.includes(i)))
+          g.mutedByGame.set(p.jid, { ids, at: entry?.at ?? null })
+        }
+        async function kill(g, p) {
+          if (!p || !p.alive) return
+          p.alive = false
+          await muteDead(g, p)
+        }
 
         function winner(g) {
           const al = alive(g), w = al.filter(p => p.role === 'werewolf').length, o = al.length - w
@@ -57,8 +81,12 @@ const feature = (module, exports, require) => {
         }
 
         // ── siklus game ──
-        async function startGame(g) {
+        async function startGame(g, opts = {}) {
           g.state = 'starting'
+          g.botAdmin = !!opts.botAdmin
+          g.meta = opts.meta || null
+          if (!g.meta) { try { g.meta = await g.sock.groupMetadata(g.chat) } catch {} }
+          g.mutedByGame = new Map()
           const roles = makeRoles(g.players.length)
           g.players.forEach((p, i) => { p.role = roles[i]; p.alive = true })
           g.witch = { heal: true, poison: true }; g.lastGuard = null; g.day = 0
@@ -70,7 +98,7 @@ const feature = (module, exports, require) => {
             if (!(await dm(g, p.jid, msg))) failed.push(p)
           }
           const cnt = {}; g.players.forEach(p => cnt[p.role] = (cnt[p.role] || 0) + 1)
-          await say(g, `🐺 *WEREWOLF DIMULAI!*\n━━━━━━━━━━━━━━━━━━━━\n${roster(g)}\n\n*Komposisi:* ${Object.entries(cnt).map(([k, v]) => `${ROLE[k].e} ${ROLE[k].n} x${v}`).join(' • ')}\nPeran dikirim lewat *chat pribadi* ke bot.${failed.length ? `\n\n⚠️ Gagal DM: ${failed.map(p => tag(p.jid)).join(' ')} — chat pribadi bot dulu, lalu tanya peranmu dengan *.wwrole*.` : ''}`)
+          await say(g, `🐺 *WEREWOLF DIMULAI!*\n━━━━━━━━━━━━━━━━━━━━\n${roster(g)}\n\n*Komposisi:* ${Object.entries(cnt).map(([k, v]) => `${ROLE[k].e} ${ROLE[k].n} x${v}`).join(' • ')}\nPeran dikirim lewat *chat pribadi* ke bot.\n\n🔇 Pemain yang tewas otomatis dibisukan di grup sampai game selesai.${g.botAdmin ? '' : '\n⚠️ Bot belum jadi admin, jadi pesan pemain mati belum bisa dihapus.'}${failed.length ? `\n\n⚠️ Gagal DM: ${failed.map(p => tag(p.jid)).join(' ')} — chat pribadi bot dulu, lalu tanya peranmu dengan *.wwrole*.` : ''}`)
           return startNight(g)
         }
 
@@ -115,8 +143,8 @@ const feature = (module, exports, require) => {
           g.state = 'dawn'; clearTimeout(g.timer); g.gen++
           const deaths = []
           const v = g.victim && P(g, g.victim)
-          if (v && v.alive && g.night.guard !== v.jid && !g.night.heal) { kill(g, v); deaths.push({ p: v, by: 'diterkam werewolf' }) }
-          if (g.night.poison) { const t = P(g, g.night.poison); if (t && t.alive) { kill(g, t); deaths.push({ p: t, by: 'keracunan' }) } }
+          if (v && v.alive && g.night.guard !== v.jid && !g.night.heal) { await kill(g, v); deaths.push({ p: v, by: 'diterkam werewolf' }) }
+          if (g.night.poison) { const t = P(g, g.night.poison); if (t && t.alive) { await kill(g, t); deaths.push({ p: t, by: 'keracunan' }) } }
           g.lastGuard = g.night.guard
           let msg = `☀️ *PAGI HARI KE-${g.day}*\n`
           msg += deaths.length ? deaths.map(d => `💀 ${tag(d.p.jid)} ditemukan tewas (${d.by}). Perannya: ${ROLE[d.p.role].e} *${ROLE[d.p.role].n}*`).join('\n') : '🕊️ Malam ini tenang — *tidak ada korban*.'
@@ -143,7 +171,7 @@ const feature = (module, exports, require) => {
           const h = g.pendingHunter; g.pendingHunter = null; clearTimeout(g.timer); g.gen++
           const cont = g.afterHunter; g.afterHunter = null
           if (target && target.alive) {
-            kill(g, target)
+            await kill(g, target)
             await say(g, `🏹 Anak panah ${tag(h.jid)} menembus ${tag(target.jid)}! Perannya: ${ROLE[target.role].e} *${ROLE[target.role].n}*`)
             const w = winner(g); if (w) return endGame(g, w)
           } else await say(g, `🏹 ${tag(h.jid)} gagal membidik — panah tak terlepas.`)
@@ -171,7 +199,7 @@ const feature = (module, exports, require) => {
           if (!cands.length || cands.length > 1) {
             await say(g, `🗳️ *HASIL VOTING*\n${lines.join('\n') || '_tidak ada suara_'}\n\n${cands.length > 1 ? '⚖️ Suara seri — tak ada yang digantung.' : '🤷 Tak ada yang dipilih — tak ada yang digantung.'}`)
           } else {
-            const t = P(g, cands[0]); kill(g, t); dead = [t]
+            const t = P(g, cands[0]); await kill(g, t); dead = [t]
             await say(g, `🗳️ *HASIL VOTING*\n${lines.join('\n')}\n\n⚖️ ${tag(t.jid)} digantung warga! Perannya: ${ROLE[t.role].e} *${ROLE[t.role].n}*`)
           }
           return afterDeaths(g, dead, () => startNight(g))
@@ -193,9 +221,19 @@ const feature = (module, exports, require) => {
           await say(g, `🏆 *${wolfWin ? '🐺 PARA WEREWOLF MENANG!' : '🏘️ DESA MENANG! Semua werewolf musnah.'}*\n━━━━━━━━━━━━━━━━━━━━\n*Peran semua pemain:*\n${g.players.map(p => `${p.alive ? '▫️' : '💀'} ${num(g, p)}. ${tag(p.jid)} — ${ROLE[p.role].e} ${ROLE[p.role].n}`).join('\n')}${rewards.length ? `\n\n🎁 *Hadiah pemenang (pemain RPG):*\n${rewards.join('\n')}` : ''}\n\n_Main lagi: .wwcreate_`)
           cleanup(g)
         }
-        function cleanup(g) { clearTimeout(g.timer); g.gen++; for (const p of g.players) if (inGame.get(p.jid) === g.chat) inGame.delete(p.jid); if (games.get(g.chat) === g) games.delete(g.chat) }
+        function cleanup(g) {
+          clearTimeout(g.timer); g.gen++
+          if (g.mutedByGame) {
+            for (const [jid, rec] of g.mutedByGame) {
+              const entry = listMute(g.chat).find(e => e.jid === jid)
+              if (entry && (rec.at === null || entry.at === rec.at)) delMute(g.chat, rec.ids)
+            }
+            g.mutedByGame.clear()
+          }
+          for (const p of g.players) if (inGame.get(p.jid) === g.chat) inGame.delete(p.jid); if (games.get(g.chat) === g) games.delete(g.chat)
+        }
 
-        const HELP = (p) => `🐺 *WEREWOLF*\n━━━━━━━━━━━━━━━━━━━━\n*Cara main*\n1. Di grup: ${p}wwcreate → semua ${p}wwjoin (min ${MIN}, maks ${MAX})\n2. Host: ${p}wwstart → peran dikirim lewat *chat pribadi* bot\n3. *Malam*: werewolf memangsa, seer memeriksa, guardian melindungi (aksi lewat chat pribadi bot)\n4. *Siang*: diskusi lalu ${p}wwvote <no> di grup untuk menggantung tersangka\n5. Desa menang jika semua werewolf mati; werewolf menang jika jumlahnya ≥ sisa warga.\n\n*Perintah grup:* ${p}wwcreate ${p}wwjoin ${p}wwleave ${p}wwstart ${p}wwplayers ${p}wwvote ${p}wwlanjut ${p}wwstop ${p}wwroles\n*Perintah pribadi:* ${p}wwkill ${p}wwcek ${p}wwjaga ${p}wwheal ${p}wwracun ${p}wwskip ${p}wwshoot ${p}wwrole`
+        const HELP = (p) => `🐺 *WEREWOLF*\n━━━━━━━━━━━━━━━━━━━━\n*Cara main*\n1. Di grup: ${p}wwcreate → semua ${p}wwjoin (min ${MIN}, maks ${MAX})\n2. Host: ${p}wwstart → peran dikirim lewat *chat pribadi* bot\n3. *Malam*: werewolf memangsa, seer memeriksa, guardian melindungi (aksi lewat chat pribadi bot)\n4. *Siang*: diskusi lalu ${p}wwvote <no> di grup untuk menggantung tersangka\n5. Pemain yang mati otomatis dibisukan di grup sampai game selesai.\n6. Desa menang jika semua werewolf mati; werewolf menang jika jumlahnya ≥ sisa warga.\n\n*Perintah grup:* ${p}wwcreate ${p}wwjoin ${p}wwleave ${p}wwstart ${p}wwplayers ${p}wwvote ${p}wwlanjut ${p}wwstop ${p}wwroles\n*Perintah pribadi:* ${p}wwkill ${p}wwcek ${p}wwjaga ${p}wwheal ${p}wwracun ${p}wwskip ${p}wwshoot ${p}wwrole`
 
         module.exports = {
           name: 'werewolf',
@@ -205,7 +243,7 @@ const feature = (module, exports, require) => {
           desc: 'Werewolf 5-20 pemain: .wwcreate, .wwjoin, .wwstart (aksi malam via chat pribadi)',
           T,   // diekspos untuk pengujian
           _games: games,
-          run: async ({ sock, m, command: c0, args, prefix, reply, pushname, isGroup, isAdmins, isCreator }) => {
+          run: async ({ sock, m, command: c0, args, prefix, reply, pushname, isGroup, isAdmins, isCreator, isBotAdmins, groupMetadata }) => {
             const c = c0 === 'ww' ? ((args.shift() || 'wwhelp').toLowerCase().replace(/^(?!ww)/, 'ww')) : c0
             const me = m.sender, name = (pushname && pushname !== 'no name') ? pushname : me.split('@')[0]
 
@@ -254,7 +292,7 @@ const feature = (module, exports, require) => {
                 if (g.state !== 'lobby') return reply('Game sudah berjalan.')
                 if (me !== g.host && !isAdmins && !isCreator) return reply(`Hanya host (${tag(g.host)}) yang bisa memulai.`)
                 if (g.players.length < MIN) return reply(`Pemain kurang (${g.players.length}/${MIN}).`)
-                return startGame(g)
+                return startGame(g, { botAdmin: isBotAdmins, meta: groupMetadata })
               }
               if (c === 'wwlanjut') {
                 if (me !== g.host && !isAdmins && !isCreator) return reply('Hanya host / admin yang bisa mempercepat.')
@@ -279,8 +317,8 @@ const feature = (module, exports, require) => {
             const chat = inGame.get(me), g = chat && games.get(chat)
             if (!g) return reply('Kamu tidak sedang dalam game werewolf.')
             const p = P(g, me)
-            if (c === 'wwrole') return reply(`${ROLE[p.role].e} Peranmu: *${ROLE[p.role].n}*\n${ROLE[p.role].d}${p.alive ? '' : '\n\n💀 Kamu sudah mati.'}`)
-            if (!p.alive && c !== 'wwshoot') return reply('💀 Kamu sudah mati — jangan membocorkan informasi ke pemain hidup ya.')
+            if (c === 'wwrole') return reply(`${ROLE[p.role].e} Peranmu: *${ROLE[p.role].n}*\n${ROLE[p.role].d}${p.alive ? '' : '\n\n💀 Kamu sudah mati dan dibisukan di grup sampai game selesai.'}`)
+            if (!p.alive && c !== 'wwshoot') return reply('💀 Kamu sudah mati dan dibisukan di grup sampai game selesai — jangan membocorkan informasi ke pemain hidup ya.')
             const tgt = byNum(g, args[0])
 
             if (c === 'wwkill') {
